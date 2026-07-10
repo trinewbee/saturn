@@ -303,6 +303,31 @@ namespace Puff.NetCore
         #endregion
     }
 
+    /// <summary>
+    /// 提供跨控制器实例安全获取"当前请求" HttpContext 的能力。
+    /// 当应用层把 JmController 的子类注册为 DI 单例（例如业务对象之间存在循环依赖，
+    /// 需要先 new 出来再互相 init 注入，随后作为单例注册进容器）并叠加
+    /// .AddControllersAsServices() 时，同一个 controller 实例会被多个并发请求复用，
+    /// 此时 ControllerBase.HttpContext/Request/RouteData 会被不同请求互相覆盖，
+    /// 导致读取到错误请求的 Body（表现为 "Reading is already in progress" 等异常）。
+    /// IHttpContextAccessor 底层基于 AsyncLocal，与 controller 实例是否复用无关，
+    /// 可以安全地拿到"当前"这次请求真正对应的 HttpContext。
+    /// 用法：在 Program.cs 中调用一次 services.AddHttpContextAccessor()，
+    /// 并在 app.Build() 之后调用 PuffHttpContextAccessor.Configure(app.Services)。
+    /// 未配置时自动回退到 ControllerBase.HttpContext，行为与旧版本完全一致。
+    /// </summary>
+    public static class PuffHttpContextAccessor
+    {
+        static IHttpContextAccessor _accessor;
+
+        public static void Configure(IHttpContextAccessor accessor) => _accessor = accessor;
+
+        public static void Configure(IServiceProvider services) =>
+            _accessor = services.GetService(typeof(IHttpContextAccessor)) as IHttpContextAccessor;
+
+        internal static HttpContext Current => _accessor?.HttpContext;
+    }
+
     public abstract class JmController : ControllerBase
     {
         JmModule _jmod;
@@ -323,12 +348,19 @@ namespace Puff.NetCore
         public IceApiResponse _MethodDispatch()
         {
             const string InternalServerError = "InternalServerError";
-            
+
+            // 优先通过 IHttpContextAccessor 获取"当前请求"真正对应的 HttpContext，
+            // 避免 controller 实例被应用层注册为 DI 单例并跨并发请求复用时，
+            // ControllerBase.HttpContext/Request/RouteData 被互相覆盖。
+            // 未配置 accessor 时回退到 ControllerBase.HttpContext（旧行为，不受影响）。
+            var httpContext = PuffHttpContextAccessor.Current ?? HttpContext;
+            var request = httpContext.Request;
+
             IceApiResponse response = null;
-            var env = new Env(Request);
+            var env = new Env(request);
             try
             {
-                var verb = (string)RouteData.Values["_verb"];
+                var verb = (string)request.RouteValues["_verb"];
                 Console.WriteLine(verb);
                 JmMethod jm = _jmod.GetJmMethod(verb);
                 if (jm == null)
@@ -341,7 +373,7 @@ namespace Puff.NetCore
                 }
 
                 // 创建中间件上下文
-                var context = new PuffContext(env, jm, this, Request);
+                var context = new PuffContext(env, jm, this, request);
                 
                 // 执行中间件管道（如果没有配置中间件，这里是空操作）
                 var shouldContinue = MiddlewarePipeline.Invoke(context, () =>
@@ -349,7 +381,7 @@ namespace Puff.NetCore
                     // 执行原有的业务逻辑（与之前完全一致）
                     // 使用内部方法获取原始 JmMethod，保持框架内部的完整功能
                     var puffContext = context as PuffContext;
-                    context.Response = JmWebInvoker.Invoke(puffContext?.InternalMethod ?? jm, this, Request);
+                    context.Response = JmWebInvoker.Invoke(puffContext?.InternalMethod ?? jm, this, request);
                 });
                 
                 if (!shouldContinue || context.IsAborted)
