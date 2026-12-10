@@ -153,11 +153,15 @@ namespace Nano.Crypt
 			}
 		}
 
-		public byte[] ComputeHash(Stream istream, HashAlgorithm alg)
+        public byte[] ComputeHash(Stream istream, HashAlgorithm alg) => ComputeHash(istream, null, alg).cryptDigest;
+
+        public (byte[] plainDigest, byte[] cryptDigest) ComputeHash(Stream istream, HashAlgorithm algPlain, HashAlgorithm algCrypt)
 		{
 			long len = istream.Length;
 			istream.Seek(0, SeekOrigin.Begin);
-			alg.Initialize();
+
+            algPlain?.Initialize();
+            algCrypt.Initialize();
 
 			const int bufSize = 0x400000;	// 4MB
 			byte[] bufS = new byte[bufSize];
@@ -166,11 +170,16 @@ namespace Nano.Crypt
 			while (len >= bufSize)
 			{
 				if (istream.Read(bufS, 0, bufSize) != bufSize)
-					throw new IOException("Read failed");
+					throw new IOException("Read failed");				
+
 				m_t.Transform(bufS, 0, bufT, 0, bufSize);
-				if (alg.TransformBlock(bufT, 0, bufSize, bufT, 0) != bufSize)
+				if (algCrypt.TransformBlock(bufT, 0, bufSize, bufT, 0) != bufSize)
 					throw new CryptographicException();
-				len -= bufSize;
+
+                if (algPlain != null && algPlain.TransformBlock(bufS, 0, bufSize, bufS, 0) != bufSize)
+                    throw new CryptographicException();
+
+                len -= bufSize;
 			}
 
 			int remain = (int)len;
@@ -178,26 +187,37 @@ namespace Nano.Crypt
 			{
 				if (istream.Read(bufS, 0, remain) != remain)
 					throw new IOException("Read failed");
+
 				int opalg = remain & ~0xF;
 				if (opalg != 0)
 				{
 					m_t.Transform(bufS, 0, bufT, 0, opalg);
-					if (alg.TransformBlock(bufT, 0, opalg, bufT, 0) != opalg)
+					if (algCrypt.TransformBlock(bufT, 0, opalg, bufT, 0) != opalg)
 						throw new CryptographicException();
-				}
+
+					if (algPlain != null && algPlain.TransformBlock(bufS, 0, opalg, bufS, 0) != opalg)
+                        throw new CryptographicException();
+                }
 
 				if (remain > opalg)
 				{
 					byte[] t = m_tail.TransformTail(bufS, opalg, remain - opalg);
-					alg.TransformFinalBlock(t, 0, t.Length);
-				}
+					algCrypt.TransformFinalBlock(t, 0, t.Length);                    
+					algPlain?.TransformFinalBlock(bufS, opalg, remain - opalg);
+                }
 				else
-					alg.TransformFinalBlock(bufT, 0, 0);
+				{
+                    algPlain?.TransformFinalBlock(bufS, 0, 0);
+					algCrypt.TransformFinalBlock(bufT, 0, 0);
+                }					
 			}
 			else
-				alg.TransformFinalBlock(bufT, 0, 0);
+			{
+                algPlain?.TransformFinalBlock(bufS, 0, 0);
+                algCrypt.TransformFinalBlock(bufT, 0, 0);
+            }
 
-			return alg.Hash;
+            return (algPlain?.Hash, algCrypt.Hash);
 		}
 
 		public byte[] ReadPart(Stream istream, long pos, int length)
